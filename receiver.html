@@ -208,6 +208,7 @@ function activateText(url) {
 playerManager.setMessageInterceptor(
   cast.framework.messages.MessageType.LOAD,
   (request) => {
+    reportPlaybackDiagnostic();
     stopOverlayClock();
     stopTextOverlay();
     const customData = (request.media && request.media.customData) || {};
@@ -304,6 +305,28 @@ function bufferedAheadSeconds() {
   }
   return 0;
 }
+
+function reportPlaybackDiagnostic(event) {
+  try {
+    const video = mediaElement();
+    const code = value => Number.isInteger(value) ? value : null;
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 1 };
+    if (event) {
+      payload.detailedErrorCode = code(event.detailedErrorCode);
+      payload.playerCode = code(event.error && event.error.code);
+      payload.mediaCode = code(video && video.error && video.error.code);
+      payload.readyState = code(video && video.readyState);
+      payload.networkState = code(video && video.networkState);
+      payload.currentTime = video && video.currentTime;
+      payload.bufferedAhead = bufferedAheadSeconds();
+    }
+    for (const sender of context.getSenders() || []) {
+      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, payload); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+playerManager.addEventListener(cast.framework.events.EventType.ERROR, reportPlaybackDiagnostic);
 
 let windowBytes = 0;
 let windowDownloadMs = 0;

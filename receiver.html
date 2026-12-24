@@ -343,9 +343,34 @@ playerManager.addEventListener(
   },
 );
 
+// A sender with a dead control socket cannot send receiver STOP.
+// Allow reconnection and keep playing while buffered media advances.
+let sawSender = false;
+let orphanedSince = null;
+let orphanPosition = null;
+function shouldCloseOrphan(connected, position, now) {
+  if (connected) {
+    sawSender = true;
+    orphanedSince = null;
+    return false;
+  }
+  if (!sawSender) return false;
+  if (orphanedSince === null || position !== orphanPosition) {
+    orphanedSince = now;
+    orphanPosition = position;
+  }
+  return now - orphanedSince >= 60000;
+}
+
 setInterval(() => {
   const senders = context.getSenders();
-  if (!senders || !senders.length) return;
+  const connected = !!(senders && senders.length);
+  const position = Number(playerManager.getCurrentTimeSec()) || 0;
+  if (shouldCloseOrphan(connected, position, performance.now())) {
+    context.stop();
+    return;
+  }
+  if (!connected) return;
   let stats = {};
   try { stats = playerManager.getStats() || {}; } catch (e) { stats = {}; }
   const payload = {

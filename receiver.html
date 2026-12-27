@@ -534,7 +534,31 @@ setInterval(() => {
 
 // Bounded numeric snapshots only. Never send error text, manifests or URLs.
 const observedMedia = new WeakSet();
-const mediaSignals = ['waiting', 'stalled', 'error', 'playing', 'canplay', 'loadedmetadata'];
+// Sample presentation timestamps without reading pixels or forcing layout per frame.
+const cadence = new WeakMap();
+function trackFrames(video) {
+  if (!video.requestVideoFrameCallback) return;
+  const stats = { frameSteps: 0, backSteps: 0, largeSteps: 0, maxStepUs: 0, sizeChanges: 0 };
+  cadence.set(video, stats);
+  let last, width, height;
+  function sample(_, frame) {
+    if (cadence.get(video) !== stats) return;
+    if (last != null && !video.seeking) {
+      const delta = Math.round((frame.mediaTime - last) * 1000000);
+      stats.frameSteps++;
+      if (delta <= 0) stats.backSteps++;
+      if (delta > 65000) stats.largeSteps++;
+      stats.maxStepUs = Math.max(stats.maxStepUs, delta);
+      if (frame.width !== width || frame.height !== height) stats.sizeChanges++;
+    }
+    last = video.seeking ? undefined : frame.mediaTime;
+    width = frame.width;
+    height = frame.height;
+    video.requestVideoFrameCallback(sample);
+  }
+  video.requestVideoFrameCallback(sample);
+}
+const mediaSignals = ['ended', 'emptied', 'resize', 'waiting', 'stalled', 'error', 'playing', 'canplay', 'loadedmetadata'];
 let lastSignalAt = -Infinity;
 function mediaSnapshot(video, signal) {
   const data = { type: 'mediaSnapshot', signal, elementPresent: Number(!!video) };
@@ -543,6 +567,14 @@ function mediaSnapshot(video, signal) {
   data.networkState = video.networkState;
   data.mediaCode = video.error ? video.error.code : null;
   data.mediaTimeMs = Math.round(video.currentTime * 1000);
+  data.mediaEnded = Number(video.ended);
+  data.elementDurationMs = Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : -1;
+  Object.assign(data, cadence.get(video));
+  if (video.getBoundingClientRect) {
+    const rect = video.getBoundingClientRect();
+    data.leftPx = Math.round(rect.left);
+    data.displayWidth = Math.round(rect.width);
+  }
   data.mediaPaused = Number(video.paused);
   data.mediaSeeking = Number(video.seeking);
   data.videoWidth = video.videoWidth;
@@ -567,12 +599,13 @@ function mediaSnapshot(video, signal) {
 function sendSnapshot(signal) {
   try {
     const video = mediaElement();
+    if (video && (signal === 'load' || !cadence.has(video))) trackFrames(video);
     if (video && !observedMedia.has(video)) {
       observedMedia.add(video);
       mediaSignals.forEach(name => video.addEventListener(name, () => {
         if (video !== mediaElement()) return;
         const now = performance.now();
-        if (name !== 'error' && now - lastSignalAt < 250) return;
+        if (!['error', 'ended', 'emptied', 'resize'].includes(name) && now - lastSignalAt < 250) return;
         lastSignalAt = now;
         sendSnapshot(name);
       }));
@@ -595,7 +628,7 @@ function reportPlaybackDiagnostic(event) {
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 6, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 7, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
     if (!event) {
       // Numeric components only. Do not export the UA, model or device ID.
       try {

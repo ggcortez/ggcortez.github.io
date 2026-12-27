@@ -4,12 +4,64 @@
 <meta charset="utf-8">
 <title>Cast Receiver</title>
 <script>
-// Install before CAF captures MediaSource. Observe only, without wrapping
-// appendBuffer, changing byte streams or modifying playback configuration.
+// Observe native operations before CAF captures MediaSource. Never retain media bytes.
 const quetzBuffers = (() => {
   const records = new Map();
   let installed = false;
   let removalID = 0;
+  function appendStats(record) {
+    return { appendHook: record.appendHook || 0, appendAttempts: record.attempts,
+      acceptedBytes: record.accepted, quotaErrors: record.quotas, appendFailures: record.failures };
+  }
+  function watchAppend(buffer, record) {
+    const nativeAppend = buffer.appendBuffer;
+    if (typeof nativeAppend !== 'function') return;
+    let pending = null;
+    function failure(op, phase, error) {
+      record.failures++;
+      try {
+        const quota = !!error && (error.name === 'QuotaExceededError' || error.code === 22);
+        if (quota) record.quotas++;
+        const data = { type: 'bufferAppend', packetKind: record.kind, phase,
+          ...appendStats(record), appendBytes: op.bytes, quotaExceeded: Number(quota),
+          exceptionCode: error && Number.isInteger(error.code) ? error.code : 0 };
+        try {
+          const ranges = buffer.buffered;
+          data.rangeCount = ranges.length;
+          if (ranges.length) {
+            data.startMs0 = Math.round(ranges.start(0) * 1000);
+            data.endMs0 = Math.round(ranges.end(0) * 1000);
+          }
+        } catch (_) {}
+        quetzBuffers.onOperation(data, buffer);
+      } catch (_) {}
+    }
+    function finish(phase) {
+      const op = pending;
+      pending = null;
+      if (op && phase) failure(op, phase);
+    }
+    buffer.addEventListener('error', () => finish('failed'));
+    buffer.addEventListener('abort', () => finish('aborted'));
+    buffer.addEventListener('updateend', () => finish());
+    function append(data) {
+      if (this !== buffer) return nativeAppend.apply(this, arguments);
+      const op = { bytes: 0 };
+      try { op.bytes = data.byteLength || 0; } catch (_) {}
+      record.attempts++;
+      try {
+        const result = nativeAppend.apply(this, arguments);
+        pending = op;
+        record.accepted += op.bytes;
+        return result;
+      } catch (error) {
+        failure(op, 'rejected', error);
+        throw error;
+      }
+    }
+    buffer.appendBuffer = append;
+    record.appendHook = Number(buffer.appendBuffer === append);
+  }
   function watchRemoval(buffer, record) {
     const nativeRemove = buffer.remove;
     if (typeof nativeRemove !== 'function') return;
@@ -23,7 +75,7 @@ const quetzBuffers = (() => {
           data['startMs' + i] = Math.round(ranges.start(i) * 1000);
           data['endMs' + i] = Math.round(ranges.end(i) * 1000);
         }
-        quetzBuffers.onRemoval(data);
+        quetzBuffers.onOperation({ ...data, ...appendStats(record) }, buffer);
       } catch (_) {}
     }
     function finish(phase) {
@@ -63,8 +115,9 @@ const quetzBuffers = (() => {
         try {
           const kind = /^audio\//i.test(type) ? 'audio' : /^video\//i.test(type) ? 'video' : null;
           if (kind) {
-            const record = { kind, source: this, updates: 0, errors: 0, aborts: 0 };
+            const record = { kind, source: this, updates: 0, errors: 0, aborts: 0, attempts: 0, accepted: 0, quotas: 0, failures: 0 };
             records.set(buffer, record);
+            try { watchAppend(buffer, record); } catch (_) {}
             try { watchRemoval(buffer, record); } catch (_) {}
             buffer.addEventListener('update', () => record.updates++);
             buffer.addEventListener('error', () => record.errors++);
@@ -95,7 +148,7 @@ const quetzBuffers = (() => {
         if (source.readyState === 'closed' || Array.prototype.indexOf.call(source.sourceBuffers, buffer) < 0) continue;
         const ranges = buffer.buffered;
         const sample = {
-          type: 'trackBuffer', packetKind: record.kind, rangeCount: ranges.length,
+          ...appendStats(record), type: 'trackBuffer', packetKind: record.kind, rangeCount: ranges.length,
           activeBuffer: Number(Array.prototype.indexOf.call(source.activeSourceBuffers, buffer) >= 0),
           removeHook: record.removeHook || 0, updating: Number(buffer.updating), updates: record.updates,
           bufferErrors: record.errors, bufferAborts: record.aborts
@@ -167,12 +220,22 @@ const CAPTION_NAMESPACE = 'urn:x-cast:app.stream.captions';
 
 const SUP_REFRESH_MS = 20000;
 const STATS_INTERVAL_MS = 10000;
-const BUFFERING_GOAL_SECONDS = 45;
+const BUFFERING_GOAL_SECONDS = 12;
 // Temporary eviction experiment. Remove bufferBehind from shakaConfig after comparison.
 const BUFFER_BEHIND_SECONDS = 90;
-quetzBuffers.onRemoval = data => {
+quetzBuffers.onOperation = (data, buffer) => {
   const video = mediaElement();
-  if (video && Number.isFinite(video.currentTime)) data.mediaTimeMs = Math.round(video.currentTime * 1000);
+  if (video && Number.isFinite(video.currentTime)) {
+    const time = video.currentTime;
+    data.mediaTimeMs = Math.round(time * 1000);
+    try {
+      const ranges = buffer.buffered;
+      data.playheadCovered = 0;
+      for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) <= time && time < ranges.end(i)) data.playheadCovered = 1;
+      }
+    } catch (_) {}
+  }
   for (const sender of context.getSenders() || []) {
     try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (_) {}
   }
@@ -532,7 +595,7 @@ function reportPlaybackDiagnostic(event) {
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 4, bufferBehindSec: BUFFER_BEHIND_SECONDS };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 5, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
       const error = event.error || {};

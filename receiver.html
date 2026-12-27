@@ -9,6 +9,51 @@
 const quetzBuffers = (() => {
   const records = new Map();
   let installed = false;
+  let removalID = 0;
+  function watchRemoval(buffer, record) {
+    const nativeRemove = buffer.remove;
+    if (typeof nativeRemove !== 'function') return;
+    let pending = null;
+    function report(op, phase) {
+      try {
+        const data = { ...op, phase };
+        const ranges = buffer.buffered;
+        data.rangeCount = ranges.length;
+        for (let i = 0; i < Math.min(3, ranges.length); ++i) {
+          data['startMs' + i] = Math.round(ranges.start(i) * 1000);
+          data['endMs' + i] = Math.round(ranges.end(i) * 1000);
+        }
+        quetzBuffers.onRemoval(data);
+      } catch (_) {}
+    }
+    function finish(phase) {
+      if (!pending) return;
+      const op = pending;
+      pending = null;
+      report(op, phase);
+    }
+    buffer.addEventListener('updateend', () => finish('after'));
+    buffer.addEventListener('abort', () => finish('aborted'));
+    buffer.addEventListener('error', () => finish('failed'));
+    function remove(start, end) {
+      if (this !== buffer) return nativeRemove.apply(this, arguments);
+      const op = { type: 'bufferRemoval', packetKind: record.kind, removalID: ++removalID,
+        removalStartMs: Number.isFinite(start) ? Math.round(start * 1000) : null,
+        removalEndMs: Number.isFinite(end) ? Math.round(end * 1000) : null,
+        endInfinite: Number(end === Infinity) };
+      report(op, 'before');
+      try {
+        const result = nativeRemove.apply(this, arguments);
+        pending = op;
+        return result;
+      } catch (error) {
+        report(op, 'rejected');
+        throw error;
+      }
+    }
+    buffer.remove = remove;
+    record.removeHook = Number(buffer.remove === remove);
+  }
   try {
     const proto = window.MediaSource.prototype;
     const add = proto.addSourceBuffer;
@@ -20,6 +65,7 @@ const quetzBuffers = (() => {
           if (kind) {
             const record = { kind, source: this, updates: 0, errors: 0, aborts: 0 };
             records.set(buffer, record);
+            try { watchRemoval(buffer, record); } catch (_) {}
             buffer.addEventListener('update', () => record.updates++);
             buffer.addEventListener('error', () => record.errors++);
             buffer.addEventListener('abort', () => record.aborts++);
@@ -51,7 +97,7 @@ const quetzBuffers = (() => {
         const sample = {
           type: 'trackBuffer', packetKind: record.kind, rangeCount: ranges.length,
           activeBuffer: Number(Array.prototype.indexOf.call(source.activeSourceBuffers, buffer) >= 0),
-          updating: Number(buffer.updating), updates: record.updates,
+          removeHook: record.removeHook || 0, updating: Number(buffer.updating), updates: record.updates,
           bufferErrors: record.errors, bufferAborts: record.aborts
         };
         for (const [key, value] of [['offsetMs', buffer.timestampOffset],
@@ -122,6 +168,15 @@ const CAPTION_NAMESPACE = 'urn:x-cast:app.stream.captions';
 const SUP_REFRESH_MS = 20000;
 const STATS_INTERVAL_MS = 10000;
 const BUFFERING_GOAL_SECONDS = 45;
+// Temporary eviction experiment. Remove bufferBehind from shakaConfig after comparison.
+const BUFFER_BEHIND_SECONDS = 90;
+quetzBuffers.onRemoval = data => {
+  const video = mediaElement();
+  if (video && Number.isFinite(video.currentTime)) data.mediaTimeMs = Math.round(video.currentTime * 1000);
+  for (const sender of context.getSenders() || []) {
+    try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (_) {}
+  }
+};
 
 let renderTimer = null;
 let refreshTimer = null;
@@ -477,7 +532,7 @@ function reportPlaybackDiagnostic(event) {
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 3 };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 4, bufferBehindSec: BUFFER_BEHIND_SECONDS };
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
       const error = event.error || {};
@@ -568,7 +623,7 @@ setInterval(() => {
 
 const playbackConfig = new cast.framework.PlaybackConfig();
 playbackConfig.shakaConfig = {
-  streaming: { bufferingGoal: BUFFERING_GOAL_SECONDS },
+  streaming: { bufferingGoal: BUFFERING_GOAL_SECONDS, bufferBehind: BUFFER_BEHIND_SECONDS },
 };
 context.start({ playbackConfig });
 </script>

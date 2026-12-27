@@ -208,6 +208,8 @@ function activateText(url) {
 playerManager.setMessageInterceptor(
   cast.framework.messages.MessageType.LOAD,
   (request) => {
+    priorSample = null;
+    lastGap = null;
     reportPlaybackDiagnostic();
     stopOverlayClock();
     stopTextOverlay();
@@ -306,14 +308,112 @@ function bufferedAheadSeconds() {
   return 0;
 }
 
+// The regular 10-second stats lose the exact boundaries of small
+// discontinuities. Send only gaps or unusual clock changes, never URLs.
+let priorSample = null;
+let lastGap = null;
+function sampleTimeline(video, now, emit) {
+  if (!video || video.paused || video.ended || video.readyState < 2) {
+    priorSample = null;
+    return;
+  }
+  const t = video.currentTime;
+  const previous = priorSample;
+  priorSample = { t, now, rate: video.playbackRate };
+  if (previous && previous.rate === video.playbackRate) {
+    const elapsed = (now - previous.now) / 1000;
+    const jump = t - previous.t - elapsed * previous.rate;
+    if (elapsed <= 1 && Math.abs(jump) >= 0.35) {
+      emit({ type: 'clockJump', from: previous.t, to: t, delta: jump, seeking: Number(video.seeking) });
+    }
+  }
+  const ranges = video.buffered;
+  for (let i = 1; i < ranges.length; ++i) {
+    const from = ranges.end(i - 1);
+    const to = ranges.start(i);
+    if (from < t || from - t > 8 || to - from < 0.1) continue;
+    if (lastGap !== from) {
+      lastGap = from;
+      emit({ type: 'bufferGap', from, to, delta: to - from });
+    }
+    break;
+  }
+}
+
+setInterval(() => {
+  sampleTimeline(mediaElement(), performance.now(), payload => {
+    for (const sender of context.getSenders() || []) {
+      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, payload); } catch (e) {}
+    }
+  });
+}, 250);
+
+// Bounded numeric snapshots only. Never send error text, manifests or URLs.
+const observedMedia = new WeakSet();
+const mediaSignals = ['waiting', 'stalled', 'error', 'playing', 'canplay', 'loadedmetadata'];
+let lastSignalAt = -Infinity;
+function mediaSnapshot(video, signal) {
+  const data = { type: 'mediaSnapshot', signal, elementPresent: Number(!!video) };
+  if (!video) return data;
+  data.readyState = video.readyState;
+  data.networkState = video.networkState;
+  data.mediaCode = video.error ? video.error.code : null;
+  data.mediaTimeMs = Math.round(video.currentTime * 1000);
+  data.mediaPaused = Number(video.paused);
+  data.mediaSeeking = Number(video.seeking);
+  data.videoWidth = video.videoWidth;
+  data.videoHeight = video.videoHeight;
+  const ranges = video.buffered;
+  if (ranges) {
+    data.rangeCount = ranges.length;
+    for (let i = 0; i < Math.min(3, ranges.length); ++i) {
+      data['startMs' + i] = Math.round(ranges.start(i) * 1000);
+      data['endMs' + i] = Math.round(ranges.end(i) * 1000);
+    }
+  }
+  if (typeof video.getVideoPlaybackQuality === 'function') {
+    const quality = video.getVideoPlaybackQuality();
+    data.totalFrames = quality.totalVideoFrames;
+    data.droppedFrames = quality.droppedVideoFrames;
+    data.corruptFrames = quality.corruptedVideoFrames;
+  }
+  return data;
+}
+
+function sendSnapshot(signal) {
+  try {
+    const video = mediaElement();
+    if (video && !observedMedia.has(video)) {
+      observedMedia.add(video);
+      mediaSignals.forEach(name => video.addEventListener(name, () => {
+        if (video !== mediaElement()) return;
+        const now = performance.now();
+        if (name !== 'error' && now - lastSignalAt < 250) return;
+        lastSignalAt = now;
+        sendSnapshot(name);
+      }));
+    }
+    const data = mediaSnapshot(video, signal);
+    for (const sender of context.getSenders() || []) {
+      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
 function reportPlaybackDiagnostic(event) {
+  sendSnapshot(event ? 'cafError' : 'load');
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 1 };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 2 };
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
-      payload.playerCode = code(event.error && event.error.code);
+      const error = event.error || {};
+      const nested = error.detail || error;
+      payload.playerCode = code(error.code);
+      payload.shakaCode = code(nested.code);
+      payload.shakaCategory = code(nested.category);
+      payload.shakaSeverity = code(nested.severity);
       payload.mediaCode = code(video && video.error && video.error.code);
       payload.readyState = code(video && video.readyState);
       payload.networkState = code(video && video.networkState);
@@ -371,6 +471,7 @@ setInterval(() => {
     return;
   }
   if (!connected) return;
+  sendSnapshot('sample');
   let stats = {};
   try { stats = playerManager.getStats() || {}; } catch (e) { stats = {}; }
   const payload = {
@@ -382,8 +483,8 @@ setInterval(() => {
     ingestMbps: (windowBytes * 8) / (STATS_INTERVAL_MS * 1000),
     segments: windowSegments,
     declaredMbps: stats.streamBandwidth ? stats.streamBandwidth / 1000000 : null,
-    decodedFrames: stats.decodedFrames || null,
-    droppedFrames: stats.droppedFrames || null,
+    decodedFrames: Number.isFinite(stats.decodedFrames) ? stats.decodedFrames : null,
+    droppedFrames: Number.isFinite(stats.droppedFrames) ? stats.droppedFrames : null,
   };
   windowBytes = 0;
   windowDownloadMs = 0;

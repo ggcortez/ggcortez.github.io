@@ -595,7 +595,19 @@ function reportPlaybackDiagnostic(event) {
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 5, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 6, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
+    if (!event) {
+      // Numeric components only. Do not export the UA, model or device ID.
+      try {
+        const ua = navigator.userAgent;
+        const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua);
+        const castBuild = /CrKey\/(\d+)/.exec(ua);
+        if (chrome) payload.chromeMajor = Number(chrome[1]);
+        if (castBuild) payload.castMajor = Number(castBuild[1]);
+        const sdk = /^(\d+)\.(\d+)\.(\d+)/.exec(String(cast.framework.VERSION));
+        if (sdk) [payload.cafMajor, payload.cafMinor, payload.cafPatch] = sdk.slice(1).map(Number);
+      } catch (_) {}
+    }
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
       const error = event.error || {};

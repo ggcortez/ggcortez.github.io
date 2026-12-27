@@ -3,6 +3,72 @@
 <head>
 <meta charset="utf-8">
 <title>Cast Receiver</title>
+<script>
+// Install before CAF captures MediaSource. Observe only, without wrapping
+// appendBuffer, changing byte streams or modifying playback configuration.
+const quetzBuffers = (() => {
+  const records = new Map();
+  let installed = false;
+  try {
+    const proto = window.MediaSource.prototype;
+    const add = proto.addSourceBuffer;
+    if (typeof add === 'function') {
+      function observe(type) {
+        const buffer = add.apply(this, arguments);
+        try {
+          const kind = /^audio\//i.test(type) ? 'audio' : /^video\//i.test(type) ? 'video' : null;
+          if (kind) {
+            const record = { kind, source: this, updates: 0, errors: 0, aborts: 0 };
+            records.set(buffer, record);
+            buffer.addEventListener('update', () => record.updates++);
+            buffer.addEventListener('error', () => record.errors++);
+            buffer.addEventListener('abort', () => record.aborts++);
+            const release = () => {
+              records.delete(buffer);
+              this.removeEventListener('sourceclose', release);
+              this.sourceBuffers.removeEventListener('removesourcebuffer', removed);
+            };
+            const removed = () => {
+              if (Array.prototype.indexOf.call(this.sourceBuffers, buffer) < 0) release();
+            };
+            this.addEventListener('sourceclose', release);
+            this.sourceBuffers.addEventListener('removesourcebuffer', removed);
+          }
+        } catch (_) {}
+        return buffer;
+      }
+      proto.addSourceBuffer = observe;
+      installed = proto.addSourceBuffer === observe;
+    }
+  } catch (_) {}
+  return () => {
+    const snapshots = [];
+    for (const [buffer, record] of records) {
+      try {
+        const source = record.source;
+        if (source.readyState === 'closed' || Array.prototype.indexOf.call(source.sourceBuffers, buffer) < 0) continue;
+        const ranges = buffer.buffered;
+        const sample = {
+          type: 'trackBuffer', packetKind: record.kind, rangeCount: ranges.length,
+          activeBuffer: Number(Array.prototype.indexOf.call(source.activeSourceBuffers, buffer) >= 0),
+          updating: Number(buffer.updating), updates: record.updates,
+          bufferErrors: record.errors, bufferAborts: record.aborts
+        };
+        for (const [key, value] of [['offsetMs', buffer.timestampOffset],
+            ['windowStartMs', buffer.appendWindowStart], ['windowEndMs', buffer.appendWindowEnd]]) {
+          if (Number.isFinite(value)) sample[key] = Math.round(value * 1000);
+        }
+        for (let i = 0; i < Math.min(3, ranges.length); i++) {
+          sample['startMs' + i] = Math.round(ranges.start(i) * 1000);
+          sample['endMs' + i] = Math.round(ranges.end(i) * 1000);
+        }
+        snapshots.push(sample);
+      } catch (_) {}
+    }
+    return { installed: Number(installed), snapshots };
+  };
+})();
+</script>
 <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 <script src="pgs-overlay.js"></script>
 <style>
@@ -394,8 +460,14 @@ function sendSnapshot(signal) {
       }));
     }
     const data = mediaSnapshot(video, signal);
+    const buffers = quetzBuffers();
+    data.mseHook = buffers.installed;
+    data.observedBuffers = buffers.snapshots.length;
     for (const sender of context.getSenders() || []) {
       try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (e) {}
+      for (const sample of buffers.snapshots.slice(0, 4)) {
+        try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, sample); } catch (e) {}
+      }
     }
   } catch (e) {}
 }
@@ -405,7 +477,7 @@ function reportPlaybackDiagnostic(event) {
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 2 };
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 3 };
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
       const error = event.error || {};

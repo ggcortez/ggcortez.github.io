@@ -3,171 +3,6 @@
 <head>
 <meta charset="utf-8">
 <title>Cast Receiver</title>
-<script>
-// Observe native operations before CAF captures MediaSource. Never retain media bytes.
-const quetzBuffers = (() => {
-  const records = new Map();
-  let installed = false;
-  let removalID = 0;
-  function appendStats(record) {
-    return { appendHook: record.appendHook || 0, appendAttempts: record.attempts,
-      acceptedBytes: record.accepted, quotaErrors: record.quotas, appendFailures: record.failures };
-  }
-  function watchAppend(buffer, record) {
-    const nativeAppend = buffer.appendBuffer;
-    if (typeof nativeAppend !== 'function') return;
-    let pending = null;
-    function failure(op, phase, error) {
-      record.failures++;
-      try {
-        const quota = !!error && (error.name === 'QuotaExceededError' || error.code === 22);
-        if (quota) record.quotas++;
-        const data = { type: 'bufferAppend', packetKind: record.kind, phase,
-          ...appendStats(record), appendBytes: op.bytes, quotaExceeded: Number(quota),
-          exceptionCode: error && Number.isInteger(error.code) ? error.code : 0 };
-        try {
-          const ranges = buffer.buffered;
-          data.rangeCount = ranges.length;
-          if (ranges.length) {
-            data.startMs0 = Math.round(ranges.start(0) * 1000);
-            data.endMs0 = Math.round(ranges.end(0) * 1000);
-          }
-        } catch (_) {}
-        quetzBuffers.onOperation(data, buffer);
-      } catch (_) {}
-    }
-    function finish(phase) {
-      const op = pending;
-      pending = null;
-      if (op && phase) failure(op, phase);
-    }
-    buffer.addEventListener('error', () => finish('failed'));
-    buffer.addEventListener('abort', () => finish('aborted'));
-    buffer.addEventListener('updateend', () => finish());
-    function append(data) {
-      if (this !== buffer) return nativeAppend.apply(this, arguments);
-      const op = { bytes: 0 };
-      try { op.bytes = data.byteLength || 0; } catch (_) {}
-      record.attempts++;
-      try {
-        const result = nativeAppend.apply(this, arguments);
-        pending = op;
-        record.accepted += op.bytes;
-        return result;
-      } catch (error) {
-        failure(op, 'rejected', error);
-        throw error;
-      }
-    }
-    buffer.appendBuffer = append;
-    record.appendHook = Number(buffer.appendBuffer === append);
-  }
-  function watchRemoval(buffer, record) {
-    const nativeRemove = buffer.remove;
-    if (typeof nativeRemove !== 'function') return;
-    let pending = null;
-    function report(op, phase) {
-      try {
-        const data = { ...op, phase };
-        const ranges = buffer.buffered;
-        data.rangeCount = ranges.length;
-        for (let i = 0; i < Math.min(3, ranges.length); ++i) {
-          data['startMs' + i] = Math.round(ranges.start(i) * 1000);
-          data['endMs' + i] = Math.round(ranges.end(i) * 1000);
-        }
-        quetzBuffers.onOperation({ ...data, ...appendStats(record) }, buffer);
-      } catch (_) {}
-    }
-    function finish(phase) {
-      if (!pending) return;
-      const op = pending;
-      pending = null;
-      report(op, phase);
-    }
-    buffer.addEventListener('updateend', () => finish('after'));
-    buffer.addEventListener('abort', () => finish('aborted'));
-    buffer.addEventListener('error', () => finish('failed'));
-    function remove(start, end) {
-      if (this !== buffer) return nativeRemove.apply(this, arguments);
-      const op = { type: 'bufferRemoval', packetKind: record.kind, removalID: ++removalID,
-        removalStartMs: Number.isFinite(start) ? Math.round(start * 1000) : null,
-        removalEndMs: Number.isFinite(end) ? Math.round(end * 1000) : null,
-        endInfinite: Number(end === Infinity) };
-      report(op, 'before');
-      try {
-        const result = nativeRemove.apply(this, arguments);
-        pending = op;
-        return result;
-      } catch (error) {
-        report(op, 'rejected');
-        throw error;
-      }
-    }
-    buffer.remove = remove;
-    record.removeHook = Number(buffer.remove === remove);
-  }
-  try {
-    const proto = window.MediaSource.prototype;
-    const add = proto.addSourceBuffer;
-    if (typeof add === 'function') {
-      function observe(type) {
-        const buffer = add.apply(this, arguments);
-        try {
-          const kind = /^audio\//i.test(type) ? 'audio' : /^video\//i.test(type) ? 'video' : null;
-          if (kind) {
-            const record = { kind, source: this, updates: 0, errors: 0, aborts: 0, attempts: 0, accepted: 0, quotas: 0, failures: 0 };
-            records.set(buffer, record);
-            try { watchAppend(buffer, record); } catch (_) {}
-            try { watchRemoval(buffer, record); } catch (_) {}
-            buffer.addEventListener('update', () => record.updates++);
-            buffer.addEventListener('error', () => record.errors++);
-            buffer.addEventListener('abort', () => record.aborts++);
-            const release = () => {
-              records.delete(buffer);
-              this.removeEventListener('sourceclose', release);
-              this.sourceBuffers.removeEventListener('removesourcebuffer', removed);
-            };
-            const removed = () => {
-              if (Array.prototype.indexOf.call(this.sourceBuffers, buffer) < 0) release();
-            };
-            this.addEventListener('sourceclose', release);
-            this.sourceBuffers.addEventListener('removesourcebuffer', removed);
-          }
-        } catch (_) {}
-        return buffer;
-      }
-      proto.addSourceBuffer = observe;
-      installed = proto.addSourceBuffer === observe;
-    }
-  } catch (_) {}
-  return () => {
-    const snapshots = [];
-    for (const [buffer, record] of records) {
-      try {
-        const source = record.source;
-        if (source.readyState === 'closed' || Array.prototype.indexOf.call(source.sourceBuffers, buffer) < 0) continue;
-        const ranges = buffer.buffered;
-        const sample = {
-          ...appendStats(record), type: 'trackBuffer', packetKind: record.kind, rangeCount: ranges.length,
-          activeBuffer: Number(Array.prototype.indexOf.call(source.activeSourceBuffers, buffer) >= 0),
-          removeHook: record.removeHook || 0, updating: Number(buffer.updating), updates: record.updates,
-          bufferErrors: record.errors, bufferAborts: record.aborts
-        };
-        for (const [key, value] of [['offsetMs', buffer.timestampOffset],
-            ['windowStartMs', buffer.appendWindowStart], ['windowEndMs', buffer.appendWindowEnd]]) {
-          if (Number.isFinite(value)) sample[key] = Math.round(value * 1000);
-        }
-        for (let i = 0; i < Math.min(3, ranges.length); i++) {
-          sample['startMs' + i] = Math.round(ranges.start(i) * 1000);
-          sample['endMs' + i] = Math.round(ranges.end(i) * 1000);
-        }
-        snapshots.push(sample);
-      } catch (_) {}
-    }
-    return { installed: Number(installed), snapshots };
-  };
-})();
-</script>
 <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 <script src="pgs-overlay.js"></script>
 <style>
@@ -220,26 +55,7 @@ const CAPTION_NAMESPACE = 'urn:x-cast:app.stream.captions';
 
 const SUP_REFRESH_MS = 20000;
 const STATS_INTERVAL_MS = 10000;
-const BUFFERING_GOAL_SECONDS = 12;
-// Temporary eviction experiment. Remove bufferBehind from shakaConfig after comparison.
-const BUFFER_BEHIND_SECONDS = 90;
-quetzBuffers.onOperation = (data, buffer) => {
-  const video = mediaElement();
-  if (video && Number.isFinite(video.currentTime)) {
-    const time = video.currentTime;
-    data.mediaTimeMs = Math.round(time * 1000);
-    try {
-      const ranges = buffer.buffered;
-      data.playheadCovered = 0;
-      for (let i = 0; i < ranges.length; i++) {
-        if (ranges.start(i) <= time && time < ranges.end(i)) data.playheadCovered = 1;
-      }
-    } catch (_) {}
-  }
-  for (const sender of context.getSenders() || []) {
-    try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (_) {}
-  }
-};
+const BUFFERING_GOAL_SECONDS = 45;
 
 let renderTimer = null;
 let refreshTimer = null;
@@ -532,123 +348,14 @@ setInterval(() => {
   });
 }, 250);
 
-// Bounded numeric snapshots only. Never send error text, manifests or URLs.
-const observedMedia = new WeakSet();
-// Sample presentation timestamps without reading pixels or forcing layout per frame.
-const cadence = new WeakMap();
-function trackFrames(video) {
-  if (!video.requestVideoFrameCallback) return;
-  const stats = { frameSteps: 0, backSteps: 0, largeSteps: 0, maxStepUs: 0, sizeChanges: 0 };
-  cadence.set(video, stats);
-  let last, width, height;
-  function sample(_, frame) {
-    if (cadence.get(video) !== stats) return;
-    if (last != null && !video.seeking) {
-      const delta = Math.round((frame.mediaTime - last) * 1000000);
-      stats.frameSteps++;
-      if (delta <= 0) stats.backSteps++;
-      if (delta > 65000) stats.largeSteps++;
-      stats.maxStepUs = Math.max(stats.maxStepUs, delta);
-      if (frame.width !== width || frame.height !== height) stats.sizeChanges++;
-    }
-    last = video.seeking ? undefined : frame.mediaTime;
-    width = frame.width;
-    height = frame.height;
-    video.requestVideoFrameCallback(sample);
-  }
-  video.requestVideoFrameCallback(sample);
-}
-const mediaSignals = ['ended', 'emptied', 'resize', 'waiting', 'stalled', 'error', 'playing', 'canplay', 'loadedmetadata'];
-let lastSignalAt = -Infinity;
-function mediaSnapshot(video, signal) {
-  const data = { type: 'mediaSnapshot', signal, elementPresent: Number(!!video) };
-  if (!video) return data;
-  data.readyState = video.readyState;
-  data.networkState = video.networkState;
-  data.mediaCode = video.error ? video.error.code : null;
-  data.mediaTimeMs = Math.round(video.currentTime * 1000);
-  data.mediaEnded = Number(video.ended);
-  data.elementDurationMs = Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : -1;
-  Object.assign(data, cadence.get(video));
-  if (video.getBoundingClientRect) {
-    const rect = video.getBoundingClientRect();
-    data.leftPx = Math.round(rect.left);
-    data.displayWidth = Math.round(rect.width);
-  }
-  data.mediaPaused = Number(video.paused);
-  data.mediaSeeking = Number(video.seeking);
-  data.videoWidth = video.videoWidth;
-  data.videoHeight = video.videoHeight;
-  const ranges = video.buffered;
-  if (ranges) {
-    data.rangeCount = ranges.length;
-    for (let i = 0; i < Math.min(3, ranges.length); ++i) {
-      data['startMs' + i] = Math.round(ranges.start(i) * 1000);
-      data['endMs' + i] = Math.round(ranges.end(i) * 1000);
-    }
-  }
-  if (typeof video.getVideoPlaybackQuality === 'function') {
-    const quality = video.getVideoPlaybackQuality();
-    data.totalFrames = quality.totalVideoFrames;
-    data.droppedFrames = quality.droppedVideoFrames;
-    data.corruptFrames = quality.corruptedVideoFrames;
-  }
-  return data;
-}
-
-function sendSnapshot(signal) {
-  try {
-    const video = mediaElement();
-    if (video && (signal === 'load' || !cadence.has(video))) trackFrames(video);
-    if (video && !observedMedia.has(video)) {
-      observedMedia.add(video);
-      mediaSignals.forEach(name => video.addEventListener(name, () => {
-        if (video !== mediaElement()) return;
-        const now = performance.now();
-        if (!['error', 'ended', 'emptied', 'resize'].includes(name) && now - lastSignalAt < 250) return;
-        lastSignalAt = now;
-        sendSnapshot(name);
-      }));
-    }
-    const data = mediaSnapshot(video, signal);
-    const buffers = quetzBuffers();
-    data.mseHook = buffers.installed;
-    data.observedBuffers = buffers.snapshots.length;
-    for (const sender of context.getSenders() || []) {
-      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, data); } catch (e) {}
-      for (const sample of buffers.snapshots.slice(0, 4)) {
-        try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, sample); } catch (e) {}
-      }
-    }
-  } catch (e) {}
-}
-
 function reportPlaybackDiagnostic(event) {
-  sendSnapshot(event ? 'cafError' : 'load');
   try {
     const video = mediaElement();
     const code = value => Number.isInteger(value) ? value : null;
-    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 7, bufferingGoalSec: BUFFERING_GOAL_SECONDS, bufferBehindSec: BUFFER_BEHIND_SECONDS };
-    if (!event) {
-      // Numeric components only. Do not export the UA, model or device ID.
-      try {
-        const ua = navigator.userAgent;
-        const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua);
-        const castBuild = /CrKey\/(\d+)/.exec(ua);
-        if (chrome) payload.chromeMajor = Number(chrome[1]);
-        if (castBuild) payload.castMajor = Number(castBuild[1]);
-        const sdk = /^(\d+)\.(\d+)\.(\d+)/.exec(String(cast.framework.VERSION));
-        if (sdk) [payload.cafMajor, payload.cafMinor, payload.cafPatch] = sdk.slice(1).map(Number);
-      } catch (_) {}
-    }
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 1 };
     if (event) {
       payload.detailedErrorCode = code(event.detailedErrorCode);
-      const error = event.error || {};
-      const nested = error.detail || error;
-      payload.playerCode = code(error.code);
-      payload.shakaCode = code(nested.code);
-      payload.shakaCategory = code(nested.category);
-      payload.shakaSeverity = code(nested.severity);
+      payload.playerCode = code(event.error && event.error.code);
       payload.mediaCode = code(video && video.error && video.error.code);
       payload.readyState = code(video && video.readyState);
       payload.networkState = code(video && video.networkState);
@@ -706,7 +413,6 @@ setInterval(() => {
     return;
   }
   if (!connected) return;
-  sendSnapshot('sample');
   let stats = {};
   try { stats = playerManager.getStats() || {}; } catch (e) { stats = {}; }
   const payload = {
@@ -718,8 +424,8 @@ setInterval(() => {
     ingestMbps: (windowBytes * 8) / (STATS_INTERVAL_MS * 1000),
     segments: windowSegments,
     declaredMbps: stats.streamBandwidth ? stats.streamBandwidth / 1000000 : null,
-    decodedFrames: Number.isFinite(stats.decodedFrames) ? stats.decodedFrames : null,
-    droppedFrames: Number.isFinite(stats.droppedFrames) ? stats.droppedFrames : null,
+    decodedFrames: stats.decodedFrames || null,
+    droppedFrames: stats.droppedFrames || null,
   };
   windowBytes = 0;
   windowDownloadMs = 0;
@@ -731,7 +437,7 @@ setInterval(() => {
 
 const playbackConfig = new cast.framework.PlaybackConfig();
 playbackConfig.shakaConfig = {
-  streaming: { bufferingGoal: BUFFERING_GOAL_SECONDS, bufferBehind: BUFFER_BEHIND_SECONDS },
+  streaming: { bufferingGoal: BUFFERING_GOAL_SECONDS },
 };
 context.start({ playbackConfig });
 </script>

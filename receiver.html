@@ -285,53 +285,78 @@ async function wProbe(event) {
   wActive = true;
   const scope = new URL('/q10w-check/', location.origin).href;
   let reg, frame, timer, listener;
-  try {
-    try {
-      const ctl = new AbortController();
-      const tid = setTimeout(()=>ctl.abort(),5500);
+  let port,ctl,closed=false,busy=false,at=0;
+  const size=28613319, unit=1048576, hashes=["f1e3a1a7940822de33463c05f9375b2f9219baca7a96b803fc4e8306296becdd", "a505055612b1312eb223778a5902c9ba8f68fd11bd4d0da9f1b38483c501d7c8", "1de6851bde4f616682ab3a08239de2e93580da8c90eb34b82b402908f4f16624", "28801500b9f2a5a868692d05d63c02405e86bb182ede635252fe36cbbc622d9f", "6694c97b9fcc0db83860f5920c0681ee2176ddda838296c99037fa9b9175d493", "034ac147487aee558b59dffdeb6b2bbf88424f508924982690aec7638495d4ff", "669c19305466e099f7f44d4f883f84c5d9f09d9de0f7fb908e6584875995f171", "4fe60fd94c8c74e7f71d7e4dd4f0cfe685163508dc21c822899b4c3db6100cdd", "07290195da99a6ed3cd2dbf34d650546323395376b3ca0b9bc8dfc1a32ad8b6b", "4c3faf8000997c103487b0287b3c70a459be6fdceea2e827700d3415308cd04f", "6c64a1fb9b9226a17f9447c0da0bf04ef80a5e35f832c5afa16856cd93eca65f", "03f2242aa3f258781c5ddbd4241a3116ad332fce0d31341821137a43e3966341", "db7eb7adf3f2e46dfa574e8cde262b7057423f89a70faa345da17beb3a3e3bc3", "f8f586107b55d8199e14ef6b87e950d0dfe964da2e21e9d405eeb7ba1ceefaa3", "5149aa54e873667b9f6bd9470614ef83a8e835c8b8fb02fc14dc6b84a26fe1ea", "b255ac747d6b13ec1fc198d35558c3a6b1fdf1e6b214dc448f9fb2aa46e03f71", "331fa7cda06cef109d0e6f55ccedb579b9a790afa7a3ea132cbc44a13e1d654b", "4e67b27445ae099e40ccb7ad70f02b93b48f377654abc14c01fa3ad0d67f925b", "2b60d615d8ef47141151f4c8b853feaa850335c99f014ca52355438567e14420", "e2d93496d8abd4834ac654139481507ceb2e4acfe34984d3c56c04f18e6a26cf", "f1457bfdac68dde774ce2fab2adf1ef772a70701e957b3c270338369a212c208", "953b9b27f9ad569d90b4c56460371bf08513cd34482ef7a7432e3419b15430e5", "6e7866cbb9428b1340e8238f53517615b28991ee13de43d08aa946a1d0a7e325", "2c0e44a184e95b7c432405f4143c0ee9f3576eb7c3ff1563405aad5816d3a62b", "724442575d0ba14798857e27ee156c7eadf6db2b8cf79dc32b6e56ef77e21843", "9f821fa495beca24a6b5f922d65c74f0b86107dfbc10e79a3df0f8ab5cbb9865", "78c8bb94ca9516921daa0b2b23cf1e9216801288b10647d8ee76332420188ede", "bd7e2372bc5a2ea33718bcdbd72ce7037e14905bcbb3d88d1f44e82f37a251ef"];
+  Object.assign(checks,{phase:'10X',blob:d.blob===true,retries:0,sent:0,detached:0});
+  async function read(offset) {
+    const end=Math.min(offset+unit,size)-1;
+    for(let i=0;i<3 && !closed;i++){
+      ctl=new AbortController();
+      const t=setTimeout(()=>ctl.abort(),5000);
       try {
-        const r = await fetch(u.href+'page',{headers:{Range:'bytes=4096-8191'},signal:ctl.signal,cache:'no-store',credentials:'omit',redirect:'error'});
-        checks.range = r.status === 206 && r.headers.get('Content-Range') === 'bytes 4096-8191/65536';
-        const b = await r.arrayBuffer();
-        checks.verified = b.byteLength === 4096 && r.headers.get('X-Session') === d.id && r.headers.get('X-Page') === await hex(b);
-      } finally { clearTimeout(tid); }
-    } catch (e) { checks.fetchError = e.name; }
-    reply('lan');
-    if (!checks.worker || !checks.stream) return;
-    const sw = navigator.serviceWorker;
-    reg = await sw.register('/q10w-worker.js',{scope,updateViaCache:'none'});
-    if (reg.scope !== scope) return;
-    checks.registered = true;
-    for (let i=0;i<60 && (!reg.active || reg.active.state!=='activated');i++) await new Promise(ok=>setTimeout(ok,100));
-    if (!reg.active || reg.active.state!=='activated') return;
-    checks.activated = true;
-    reply('active');
-    const channel = new MessageChannel();
-    const armed = await new Promise(ok=>{
-      const id = setTimeout(()=>ok(false),3000);
-      channel.port1.onmessage=e=>{clearTimeout(id);ok(e.data===d.id);};
-      reg.active.postMessage({id:d.id,base:u.href},[channel.port2]);
-    });
-    checks.armed = armed;
-    if (!armed) return;
-    frame = document.createElement('iframe');
-    frame.style.cssText='position:absolute;left:0;top:0;width:4px;height:4px;opacity:0;pointer-events:none';
+        const r=await fetch(u.href+'sample.mp4',{headers:{Range:'bytes='+offset+'-'+end},signal:ctl.signal,cache:'no-store',credentials:'omit',redirect:'error'});
+        if(r.status!==206 || r.headers.get('X-Session')!==d.id || r.headers.get('Content-Range')!=='bytes '+offset+'-'+end+'/'+size)throw Error();
+        const b=await r.arrayBuffer();
+        if(b.byteLength!==end-offset+1 || await hex(b)!==hashes[offset/unit])throw Error();
+        return b;
+      } catch(e) {
+        if(i===2 || closed) throw e;
+        checks.retries++;
+        reply('retry');
+      } finally {clearTimeout(t);}
+    }
+    throw Error();
+  }
+  try {
+    reg=await navigator.serviceWorker.register('/q10w-worker.js',{scope,updateViaCache:'none'});
+    if(reg.scope!==scope)return;
+    for(let i=0;i<80 && (reg.installing||reg.waiting||!reg.active||reg.active.state!=='activated');i++)await new Promise(ok=>setTimeout(ok,100));
+    if(!reg.active||reg.active.state!=='activated')return;
+    const channel=new MessageChannel();
+    port=channel.port1;
     await new Promise(ok=>{
-      timer = setTimeout(()=>{checks.timeout=true;ok();},24000);
-      listener = e=>{
-        if (e.origin!==location.origin || e.source!==frame.contentWindow || e.data.id!==d.id) return;
-        if (!['controlled','streamed','playing','ended','failed'].includes(e.data.step)) return;
-        checks[e.data.step]=true;
-        if (Number.isFinite(e.data.pos)) checks.position=e.data.pos;
-        reply(e.data.step);
-        if (['ended','failed'].includes(e.data.step)) ok();
+      timer=setTimeout(()=>{checks.timeout=true;ok();},50000);
+      port.onmessage=async e=>{
+        const m=e.data;
+        if(m.id!==d.id||closed)return;
+        if(m.kind==='armed'&&!frame){
+          checks.armed=true;reply('armed');
+          frame=document.createElement('iframe');
+          frame.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:0;background:black;z-index:9999';
+          listener=e=>{
+            if(e.origin!==location.origin||e.source!==frame.contentWindow||!e.data||e.data.id!==d.id)return;
+            const {step,pos,frames,code}=e.data;
+            if(!['controlled','verified','playing','progress','ended','failed'].includes(step))return;
+            Object.assign(checks,{pos,frames,code});checks[step]=true;reply(step);
+            if(step==='ended'||step==='failed')ok();
+          };
+          window.addEventListener('message',listener);
+          frame.src=scope;
+          document.body.appendChild(frame);
+        }else if(m.kind==='need'){
+          if(busy||m.at!==at||at>=size){checks.sequenceError=true;ok();return;}
+          busy=true;
+          try {
+            const b=await read(at);
+            if(closed)return;
+            const n=b.byteLength;
+            port.postMessage({id:d.id,at,b},[b]);
+            at+=n;checks.sent++;
+            if(!b.byteLength)checks.detached++;
+          } catch(e){checks.readError=e.name;ok();}
+          finally {busy=false;}
+        }else if(['received','clip','cancel','error'].includes(m.kind)){
+          checks.received=m.at;checks[m.kind==='received'?'ack':m.kind]=true;reply(m.kind);
+          if(m.kind==='error')ok();
+        }
       };
-      window.addEventListener('message',listener);
-      frame.src=scope;
-      document.body.appendChild(frame);
+      reg.active.postMessage({id:d.id,phase:'10X',blob:checks.blob},[channel.port2]);
     });
-  } catch (e) { checks.workerError=e.name; }
+  } catch(e){checks.workerError=e.name;}
   finally {
+    closed=true;
+    if(ctl)ctl.abort();
+    if(port)port.close();
     clearTimeout(timer);
     if (listener) window.removeEventListener('message',listener);
     if (frame) frame.remove();
@@ -345,7 +370,7 @@ async function wProbe(event) {
 
 context.addCustomMessageListener(CAPTION_NAMESPACE, (event) => {
   const data = event.data || {};
-  if (data.type === 'w-probe') { void wProbe(event).catch(()=>{}); return; }
+  if (data.type === 'x-probe') { void wProbe(event).catch(()=>{}); return; }
   if (data.type === 'video-capability' && typeof data.manifestUrl === 'string') {
     void reportVideoCapability(event);
   } else if (data.type === 'pgs' && data.url) {

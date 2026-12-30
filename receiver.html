@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cast Receiver</title>
+<script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<script src="pgs-overlay.js"></script>
+<style>
+  html, body { margin: 0; background: #000; width: 100%; height: 100%; overflow: hidden; }
+  cast-media-player { width: 100%; height: 100%; }
+
+  #pgs-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    object-fit: contain;
+  }
+
+  #text-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 8%;
+    text-align: center;
+    pointer-events: none;
+    font-family: sans-serif;
+    font-size: 3.2vh;
+    line-height: 1.4;
+    color: #fff;
+    text-shadow: 0 0 4px #000, 0 0 8px #000;
+    white-space: pre-line;
+  }
+  #text-overlay span {
+    background: rgba(0, 0, 0, 0.6);
+    padding: 0.1em 0.4em;
+    border-radius: 0.15em;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+</style>
+</head>
+<body>
+<cast-media-player></cast-media-player>
+<canvas id="pgs-overlay" width="1920" height="1080"></canvas>
+<div id="text-overlay"></div>
+<script>
+'use strict';
+
+const context = cast.framework.CastReceiverContext.getInstance();
+const playerManager = context.getPlayerManager();
+const overlay = new PgsRenderer(document.getElementById('pgs-overlay'));
+const CAPTION_NAMESPACE = 'urn:x-cast:app.stream.captions';
+
+const SUP_REFRESH_MS = 20000;
+const STATS_INTERVAL_MS = 10000;
+const BUFFERING_GOAL_SECONDS = 45;
+
+let renderTimer = null;
+let refreshTimer = null;
+let activeSupUrl = null;
+
+function startOverlayClock() {
+  if (renderTimer !== null) return;
+  renderTimer = setInterval(() => {
+    overlay.renderAt(playerManager.getCurrentTimeSec());
+  }, 100);
+}
+
+function stopOverlayClock() {
+  if (renderTimer !== null) {
+    clearInterval(renderTimer);
+    renderTimer = null;
+  }
+  if (refreshTimer !== null) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  activeSupUrl = null;
+  overlay.clear();
+}
+
+async function refreshActiveSup() {
+  if (!activeSupUrl) return;
+  try {
+    const sets = await overlay.load(`${activeSupUrl}?t=${Date.now()}`);
+    console.log(`[stream] pgs refresh, displaySets=${sets}`);
+  } catch (error) {
+    console.warn(`[stream] pgs refresh failed: ${error.message}`);
+  }
+}
+
+async function activatePgs(url) {
+  try {
+    const sets = await overlay.load(url);
+    activeSupUrl = url;
+    startOverlayClock();
+    if (refreshTimer === null) {
+      refreshTimer = setInterval(refreshActiveSup, SUP_REFRESH_MS);
+    }
+    console.log(`[stream] pgs overlay active, displaySets=${sets}`);
+  } catch (error) {
+    console.warn(`[stream] pgs overlay failed: ${error.message}`);
+    stopOverlayClock();
+  }
+}
+
+const textOverlayElement = document.getElementById('text-overlay');
+const VTT_REFRESH_MS = 20000;
+
+let textCues = [];
+let textRenderTimer = null;
+let textRefreshTimer = null;
+let activeVttUrl = null;
+let renderedCueText = null;
+
+function parseWebVTT(body) {
+  const timestamp = (raw) => {
+    const match = raw.match(/(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})/);
+    if (!match) return null;
+    return (Number(match[1] || 0) * 3600)
+      + (Number(match[2]) * 60)
+      + Number(match[3])
+      + (Number(match[4]) / 1000);
+  };
+  const cues = [];
+  const blocks = body.replace(/\r/g, '').split(/\n\n+/);
+  for (const block of blocks) {
+    const lines = block.split('\n').filter((line) => line.length > 0);
+    const timingIndex = lines.findIndex((line) => line.includes('-->'));
+    if (timingIndex < 0) continue;
+    const [rawStart, rawEnd] = lines[timingIndex].split('-->');
+    const start = timestamp(rawStart);
+    const end = timestamp(rawEnd || '');
+    if (start === null || end === null) continue;
+    const text = lines.slice(timingIndex + 1)
+      .join('\n')
+      .replace(/<[^>]*>/g, '')
+      .trim();
+    if (text.length > 0) {
+      cues.push({ start, end, text });
+    }
+  }
+  cues.sort((a, b) => a.start - b.start);
+  return cues;
+}
+
+function renderTextAt(seconds) {
+  const active = textCues.filter(
+    (cue) => seconds >= cue.start && seconds < cue.end,
+  );
+  const text = active.map((cue) => cue.text).join('\n');
+  if (text === renderedCueText) return;
+  renderedCueText = text;
+  textOverlayElement.textContent = '';
+  if (text.length > 0) {
+    const span = document.createElement('span');
+    span.textContent = text;
+    textOverlayElement.appendChild(span);
+  }
+}
+
+async function refreshActiveVtt() {
+  if (!activeVttUrl) return;
+  try {
+    const response = await fetch(`${activeVttUrl}?t=${Date.now()}`);
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    const cues = parseWebVTT(await response.text());
+    textCues = cues;
+    console.log(`[stream] vtt refresh, cues=${cues.length}`);
+  } catch (error) {
+    console.warn(`[stream] vtt refresh failed: ${error.message}`);
+  }
+}
+
+function stopTextOverlay() {
+  if (textRenderTimer !== null) {
+    clearInterval(textRenderTimer);
+    textRenderTimer = null;
+  }
+  if (textRefreshTimer !== null) {
+    clearInterval(textRefreshTimer);
+    textRefreshTimer = null;
+  }
+  activeVttUrl = null;
+  textCues = [];
+  renderedCueText = null;
+  textOverlayElement.textContent = '';
+}
+
+function activateText(url) {
+  activeVttUrl = url;
+  textCues = [];
+  renderedCueText = null;
+  refreshActiveVtt();
+  if (textRenderTimer === null) {
+    textRenderTimer = setInterval(() => {
+      renderTextAt(playerManager.getCurrentTimeSec());
+    }, 100);
+  }
+  if (textRefreshTimer === null) {
+    textRefreshTimer = setInterval(refreshActiveVtt, VTT_REFRESH_MS);
+  }
+  console.log('[stream] text overlay active');
+}
+
+playerManager.setMessageInterceptor(
+  cast.framework.messages.MessageType.LOAD,
+  (request) => {
+    priorSample = null;
+    lastGap = null;
+    reportPlaybackDiagnostic();
+    stopOverlayClock();
+    stopTextOverlay();
+    const customData = (request.media && request.media.customData) || {};
+    if (customData.pgsUrl) {
+      activatePgs(customData.pgsUrl);
+    }
+    if (customData.textUrl) {
+      activateText(customData.textUrl);
+    }
+    return request;
+  },
+);
+
+async function reportVideoCapability(event) {
+  const data = event.data;
+  let supported = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const response = await fetch(data.manifestUrl, { signal: controller.signal });
+    if (!response.ok) throw new Error('manifest unavailable');
+    const doc = new DOMParser().parseFromString(await response.text(), 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error('invalid manifest');
+    const results = [];
+    for (const rep of doc.querySelectorAll('Representation')) {
+      const adaptation = rep.parentElement;
+      const attr = (name) => rep.getAttribute(name) || adaptation.getAttribute(name);
+      const mime = attr('mimeType');
+      const codecs = (attr('codecs') || '').split(',').map((value) => value.trim())
+        .filter((value) => /^(hev1|hvc1|avc1|avc3|vp09|av01)\./.test(value));
+      if (!mime || !mime.startsWith('video/') || !codecs.length) continue;
+      const width = Number(attr('width')) || undefined;
+      const height = Number(attr('height')) || undefined;
+      const rate = (attr('frameRate') || '').split('/').map(Number);
+      const fps = rate.length === 2 ? rate[0] / rate[1] : rate[0];
+      results.push(context.canDisplayType(mime, codecs.join(','), width, height,
+        Number.isFinite(fps) && fps > 0 ? fps : undefined));
+    }
+    if (results.length) supported = results.every(Boolean);
+  } catch (e) {
+    supported = null;
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    context.sendCustomMessage(CAPTION_NAMESPACE, event.senderId, {
+      type: 'video-capability-result', requestId: data.requestId, supported,
+    });
+  } catch (e) {}
+}
+
+let wActive = false;
+async function wProbe(event) {
+  const d = event.data;
+  if (wActive || !/^[a-f0-9]{32}$/.test(d.id)) return;
+  const checks = {
+    secure: isSecureContext, worker: 'serviceWorker' in navigator,
+    stream: typeof ReadableStream === 'function', digest: !!crypto.subtle,
+    mse: typeof MediaSource === 'function', abort: typeof AbortController === 'function'
+  };
+  function reply(stage) {
+    try { context.sendCustomMessage(CAPTION_NAMESPACE, event.senderId,
+      {type:'w-result',version:1,requestId:d.id,stage,checks:{...checks}}); } catch (_) {}
+  }
+  reply('features');
+  if (!checks.digest || !/^[a-f0-9]{64}$/.test(d.key)) return;
+  const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)), b=>b.toString(16).padStart(2,'0')).join('');
+  if (await hex(new TextEncoder().encode(d.key)) !== '0de01202c2cf5806eb5e9e5a05c6cba1bac60059ab80b31ebf9a074395f7ac87' || wActive) return;
+  const u = new URL(d.base);
+  if (u.protocol !== 'http:' || u.username || u.password || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u.hostname) ||
+      !/^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || u.pathname !== '/'+d.id+'/' || u.search || u.hash) return;
+  wActive = true;
+  const scope = new URL('/q10w-check/', location.origin).href;
+  let reg, frame, timer, listener;
+  try {
+    try {
+      const ctl = new AbortController();
+      const tid = setTimeout(()=>ctl.abort(),5500);
+      try {
+        const r = await fetch(u.href+'page',{headers:{Range:'bytes=4096-8191'},signal:ctl.signal,cache:'no-store',credentials:'omit',redirect:'error'});
+        checks.range = r.status === 206 && r.headers.get('Content-Range') === 'bytes 4096-8191/65536';
+        const b = await r.arrayBuffer();
+        checks.verified = b.byteLength === 4096 && r.headers.get('X-Session') === d.id && r.headers.get('X-Page') === await hex(b);
+      } finally { clearTimeout(tid); }
+    } catch (e) { checks.fetchError = e.name; }
+    reply('lan');
+    if (!checks.worker || !checks.stream) return;
+    const sw = navigator.serviceWorker;
+    reg = await sw.register('/q10w-worker.js',{scope,updateViaCache:'none'});
+    if (reg.scope !== scope) return;
+    checks.registered = true;
+    for (let i=0;i<60 && (!reg.active || reg.active.state!=='activated');i++) await new Promise(ok=>setTimeout(ok,100));
+    if (!reg.active || reg.active.state!=='activated') return;
+    checks.activated = true;
+    reply('active');
+    const channel = new MessageChannel();
+    const armed = await new Promise(ok=>{
+      const id = setTimeout(()=>ok(false),3000);
+      channel.port1.onmessage=e=>{clearTimeout(id);ok(e.data===d.id);};
+      reg.active.postMessage({id:d.id,base:u.href},[channel.port2]);
+    });
+    checks.armed = armed;
+    if (!armed) return;
+    frame = document.createElement('iframe');
+    frame.style.cssText='position:absolute;left:0;top:0;width:4px;height:4px;opacity:0;pointer-events:none';
+    await new Promise(ok=>{
+      timer = setTimeout(()=>{checks.timeout=true;ok();},24000);
+      listener = e=>{
+        if (e.origin!==location.origin || e.source!==frame.contentWindow || e.data.id!==d.id) return;
+        if (!['controlled','streamed','playing','ended','failed'].includes(e.data.step)) return;
+        checks[e.data.step]=true;
+        if (Number.isFinite(e.data.pos)) checks.position=e.data.pos;
+        reply(e.data.step);
+        if (['ended','failed'].includes(e.data.step)) ok();
+      };
+      window.addEventListener('message',listener);
+      frame.src=scope;
+      document.body.appendChild(frame);
+    });
+  } catch (e) { checks.workerError=e.name; }
+  finally {
+    clearTimeout(timer);
+    if (listener) window.removeEventListener('message',listener);
+    if (frame) frame.remove();
+    if (reg && reg.scope===scope) {
+      try {checks.removed=await reg.unregister();} catch (_) {checks.removed=false;}
+    }
+    wActive=false;
+    reply('done');
+  }
+}
+
+context.addCustomMessageListener(CAPTION_NAMESPACE, (event) => {
+  const data = event.data || {};
+  if (data.type === 'w-probe') { void wProbe(event).catch(()=>{}); return; }
+  if (data.type === 'video-capability' && typeof data.manifestUrl === 'string') {
+    void reportVideoCapability(event);
+  } else if (data.type === 'pgs' && data.url) {
+    stopTextOverlay();
+    activatePgs(data.url);
+  } else if (data.type === 'off') {
+    stopOverlayClock();
+  } else if (data.type === 'text' && data.url) {
+    stopOverlayClock();
+    activateText(data.url);
+  } else if (data.type === 'text-off') {
+    stopTextOverlay();
+  }
+});
+
+playerManager.addEventListener(
+  cast.framework.events.EventType.MEDIA_FINISHED,
+  () => {
+    stopOverlayClock();
+    stopTextOverlay();
+  },
+);
+
+function mediaElement() {
+  const player = document.querySelector('cast-media-player');
+  if (player && player.shadowRoot) {
+    const inner = player.shadowRoot.querySelector('video');
+    if (inner) return inner;
+  }
+  return document.querySelector('video');
+}
+
+function bufferedAheadSeconds() {
+  const video = mediaElement();
+  if (!video || !video.buffered) return null;
+  const t = video.currentTime;
+  for (let i = 0; i < video.buffered.length; i += 1) {
+    if (video.buffered.start(i) <= t + 0.5 && video.buffered.end(i) >= t) {
+      return Math.max(0, video.buffered.end(i) - t);
+    }
+  }
+  return 0;
+}
+
+// The regular 10-second stats lose the exact boundaries of small
+// discontinuities. Send only gaps or unusual clock changes, never URLs.
+let priorSample = null;
+let lastGap = null;
+function sampleTimeline(video, now, emit) {
+  if (!video || video.paused || video.ended || video.readyState < 2) {
+    priorSample = null;
+    return;
+  }
+  const t = video.currentTime;
+  const previous = priorSample;
+  priorSample = { t, now, rate: video.playbackRate };
+  if (previous && previous.rate === video.playbackRate) {
+    const elapsed = (now - previous.now) / 1000;
+    const jump = t - previous.t - elapsed * previous.rate;
+    if (elapsed <= 1 && Math.abs(jump) >= 0.35) {
+      emit({ type: 'clockJump', from: previous.t, to: t, delta: jump, seeking: Number(video.seeking) });
+    }
+  }
+  const ranges = video.buffered;
+  for (let i = 1; i < ranges.length; ++i) {
+    const from = ranges.end(i - 1);
+    const to = ranges.start(i);
+    if (from < t || from - t > 8 || to - from < 0.1) continue;
+    if (lastGap !== from) {
+      lastGap = from;
+      emit({ type: 'bufferGap', from, to, delta: to - from });
+    }
+    break;
+  }
+}
+
+setInterval(() => {
+  sampleTimeline(mediaElement(), performance.now(), payload => {
+    for (const sender of context.getSenders() || []) {
+      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, payload); } catch (e) {}
+    }
+  });
+}, 250);
+
+function reportPlaybackDiagnostic(event) {
+  try {
+    const video = mediaElement();
+    const code = value => Number.isInteger(value) ? value : null;
+    const payload = { type: event ? 'playbackError' : 'diagnosticsReady', version: 1 };
+    if (event) {
+      payload.detailedErrorCode = code(event.detailedErrorCode);
+      payload.playerCode = code(event.error && event.error.code);
+      payload.mediaCode = code(video && video.error && video.error.code);
+      payload.readyState = code(video && video.readyState);
+      payload.networkState = code(video && video.networkState);
+      payload.currentTime = video && video.currentTime;
+      payload.bufferedAhead = bufferedAheadSeconds();
+    }
+    for (const sender of context.getSenders() || []) {
+      try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, payload); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+playerManager.addEventListener(cast.framework.events.EventType.ERROR, reportPlaybackDiagnostic);
+
+let windowBytes = 0;
+let windowDownloadMs = 0;
+let windowSegments = 0;
+
+playerManager.addEventListener(
+  cast.framework.events.EventType.SEGMENT_DOWNLOADED,
+  (event) => {
+    if (typeof event.size === 'number' && typeof event.downloadTime === 'number') {
+      windowBytes += event.size;
+      windowDownloadMs += event.downloadTime;
+      windowSegments += 1;
+    }
+  },
+);
+
+// A sender with a dead control socket cannot send receiver STOP.
+// Allow reconnection and keep playing while buffered media advances.
+let sawSender = false;
+let orphanedSince = null;
+let orphanPosition = null;
+function shouldCloseOrphan(connected, position, now) {
+  if (connected) {
+    sawSender = true;
+    orphanedSince = null;
+    return false;
+  }
+  if (!sawSender) return false;
+  if (orphanedSince === null || position !== orphanPosition) {
+    orphanedSince = now;
+    orphanPosition = position;
+  }
+  return now - orphanedSince >= 60000;
+}
+
+setInterval(() => {
+  const senders = context.getSenders();
+  const connected = !!(senders && senders.length);
+  const position = Number(playerManager.getCurrentTimeSec()) || 0;
+  if (shouldCloseOrphan(connected, position, performance.now())) {
+    context.stop();
+    return;
+  }
+  if (!connected) return;
+  let stats = {};
+  try { stats = playerManager.getStats() || {}; } catch (e) { stats = {}; }
+  const payload = {
+    type: 'stats',
+    state: playerManager.getPlayerState(),
+    currentTime: playerManager.getCurrentTimeSec(),
+    bufferedAhead: bufferedAheadSeconds(),
+    fetchMbps: windowDownloadMs > 0 ? (windowBytes * 8) / (windowDownloadMs * 1000) : null,
+    ingestMbps: (windowBytes * 8) / (STATS_INTERVAL_MS * 1000),
+    segments: windowSegments,
+    declaredMbps: stats.streamBandwidth ? stats.streamBandwidth / 1000000 : null,
+    decodedFrames: stats.decodedFrames || null,
+    droppedFrames: stats.droppedFrames || null,
+  };
+  windowBytes = 0;
+  windowDownloadMs = 0;
+  windowSegments = 0;
+  senders.forEach((sender) => {
+    try { context.sendCustomMessage(CAPTION_NAMESPACE, sender.id, payload); } catch (e) {}
+  });
+}, STATS_INTERVAL_MS);
+
+const playbackConfig = new cast.framework.PlaybackConfig();
+playbackConfig.shakaConfig = {
+  streaming: { bufferingGoal: BUFFERING_GOAL_SECONDS },
+};
+context.start({ playbackConfig });
+</script>
+</body>
+</html>

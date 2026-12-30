@@ -1,25 +1,26 @@
-const root=self.registration.scope,size=28613319;
+const root=self.registration.scope,size=863797827,unit=1048576;
 let probe;
 self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('message',e=>{
   if(!e.source||new URL(e.source.url).pathname!=='/receiver.html'||!e.ports[0])return;
-  const {id,phase,blob}=e.data;
-  if(phase!=='10X'||!/^[a-f0-9]{32}$/.test(id))return;
+  const {id,phase,seek}=e.data;
+  if(phase!=='10Y'||!/^[a-f0-9]{32}$/.test(id))return;
   const port=e.ports[0];
-  let at=0,waiting;
-  const send=kind=>port.postMessage({id,kind,at});
+  let waiting,chain=Promise.resolve(),seq=0;
+  const send=(kind,at=0,gen=0)=>port.postMessage({id,kind,at,gen});
   port.onmessage=e=>{
     const m=e.data;
-    if(!waiting||m.id!==id||m.at!==at||!(m.b instanceof ArrayBuffer)||m.b.byteLength!==Math.min(size-at,1048576))return send('error');
-    at+=m.b.byteLength;
-    if(at===size||at===1048576||at%8388608===0)send('received');
-    const done=waiting;waiting=null;done(new Uint8Array(m.b));
+    if(!waiting||m.id!==id||m.gen!==waiting.gen||m.at!==waiting.at||!(m.b instanceof ArrayBuffer)||m.b.byteLength!==Math.min(size-m.at,unit))return send('error');
+    const w=waiting;waiting=null;clearTimeout(w.timer);w.ok(new Uint8Array(m.b));
   };
-  probe={id,blob,send,read:()=>new Promise((ok,fail)=>{
-    const timer=setTimeout(()=>{waiting=null;send('error');fail(Error());},18000);
-    waiting=b=>{clearTimeout(timer);ok(b);};send('need');
-  })};
+  probe={id,seek,send,next:()=>++seq,read:(at,g)=>{
+    const result=chain.then(()=>g.dead?null:new Promise((ok,fail)=>{
+      const timer=setTimeout(()=>{waiting=null;send('error',at,g.n);fail(Error());},20000);
+      waiting={ok,at,gen:g.n,timer};send('need',at,g.n);
+    }));
+    chain=result.then(()=>{},()=>{});return result;
+  }};
   send('armed');
 });
 self.addEventListener('fetch',e=>{
@@ -27,43 +28,45 @@ self.addEventListener('fetch',e=>{
   const p=probe,url=e.request.url;
   if(url===root){
     const html=`<style>body{margin:0}video{width:100%;height:100%}</style><video muted playsinline></video><script>
-    const v=document.querySelector('video');
-    const tell=step=>parent.postMessage({step,id:'${p.id}',pos:v.currentTime,frames:v.getVideoPlaybackQuality?v.getVideoPlaybackQuality().totalVideoFrames:v.webkitDecodedFrameCount,code:v.error?v.error.code:0},location.origin);
-    (async()=>{
-      if(!navigator.serviceWorker.controller)throw Error();
-      tell('controlled');
-      if((await (await fetch('./prime')).text())!=='ready')throw Error();
-      v.onplaying=()=>tell('playing');
-      v.onended=()=>tell('ended');
-      v.onerror=()=>tell('failed');
-      let last=0;
-      v.ontimeupdate=()=>{if(v.currentTime-last>2){last=v.currentTime;tell('progress');}};
-      v.muted=true;
-      if(${p.blob===true}){
-        const b=await (await fetch('./clip')).arrayBuffer();
-        const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),x=>x.toString(16).padStart(2,'0')).join('');
-        if(hash!=='6323b0470fae460e239d5a8ce24fa85d817259375111233969aa8e376ff94d88')throw Error();
-        tell('verified');
-        v.src=URL.createObjectURL(new Blob([b],{type:'video/mp4'}));
-      }else v.src='./clip';
-      await v.play();
-    })().catch(()=>tell('failed'));
+    const v=document.querySelector('video'),targets=${p.seek===true?'[213,35,276]':'[]'};
+    let index=0,goal=0,prev=-1,threshold=10;
+    const tell=step=>{
+      const q=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};
+      parent.postMessage({step,id:'${p.id}',pos:v.currentTime,frames:q.totalVideoFrames||v.webkitDecodedFrameCount,dropped:q.droppedVideoFrames,goal,index,code:v.error?v.error.code:0},location.origin);
+    };
+    v.onplaying=()=>tell('playing');
+    v.onended=()=>tell(v.currentTime>=299.5&&index===targets.length?'ended':'failed');
+    v.onerror=()=>tell('failed');
+    v.onwaiting=()=>tell('waiting');
+    v.onseeked=()=>tell('seeked');
+    v.ontimeupdate=()=>{
+      if(v.seeking||v.paused)return;
+      if(Math.abs(v.currentTime-prev)>=3){prev=v.currentTime;tell('progress');}
+      if(index<targets.length&&v.currentTime>=threshold){
+        goal=targets[index++];threshold=goal+9;tell('seek');v.currentTime=goal;
+      }
+    };
+    if(navigator.serviceWorker.controller)tell('controlled');
+    v.muted=true;v.src='./clip';v.play().catch(()=>tell('failed'));
     </script>`;
     e.respondWith(new Response(html,{headers:{'Content-Type':'text/html','Cache-Control':'no-store'}}));
-  }else if(url===root+'prime'&&!p.started){
-    p.started=true;
-    e.respondWith(p.read().then(b=>{p.first=b;return new Response('ready');}));
-  }else if(url===root+'clip'&&p.first&&!p.used){
-    p.used=true;p.send('clip');
-    let n=0;
+  }else if(url===root+'clip'){
+    const range=e.request.headers.get('Range'),m=/^bytes=(\d+)-(\d*)$/.exec(range);
+    let at=m?+m[1]:0;
+    const end=m&&m[2]?Math.min(size,+m[2]+1):size;
+    if((range&&!m)||at>=end)return e.respondWith(new Response(null,{status:416,headers:{'Content-Range':'bytes */'+size}}));
+    const g={n:p.next(),dead:false};
+    const headers={'Content-Type':'video/mp4','Content-Length':String(end-at),'Cache-Control':'no-store','Accept-Ranges':'bytes'};
+    if(m)headers['Content-Range']='bytes '+at+'-'+(end-1)+'/'+size;
+    p.send('clip',at,g.n);
     const stream=new ReadableStream({async pull(c){
-      const b=p.first||await p.read();p.first=null;
-      n+=b.byteLength;c.enqueue(b);
-      if(n===size)c.close();
-    },cancel(){p.send('cancel');}});
-    const partial=e.request.headers.get('Range')==='bytes=0-';
-    const headers={'Content-Type':'video/mp4','Content-Length':String(size),'Cache-Control':'no-store'};
-    if(partial)headers['Content-Range']='bytes 0-'+(size-1)+'/'+size;
-    e.respondWith(new Response(stream,{status:partial?206:200,headers}));
+      const offset=at-at%unit;
+      const b=await p.read(offset,g);
+      if(g.dead)return;
+      const part=b.subarray(at-offset,Math.min(end-offset,b.length));
+      at+=part.length;c.enqueue(part);
+      if(at===end){c.close();p.send('received',at,g.n);}
+    },cancel(){g.dead=true;p.send('cancel',at,g.n);}});
+    e.respondWith(new Response(e.request.method==='HEAD'?null:stream,{status:m?206:200,headers}));
   }
 });
